@@ -1,6 +1,6 @@
 name: docker-ros2
 
-# ROS2 images: humble, jazzy, kilted and lyrical.
+# ROS2 images: humble, jazzy and lyrical.
 #
 # The images built from this tree (docker/*/latest) compile the workspace, which
 # is far too slow to emulate, so every arch of those is built natively: amd64 on
@@ -35,15 +35,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        docker_tag: [humble-latest, jazzy-latest, kilted-latest, lyrical-latest]
+        docker_tag: [humble-latest, jazzy-latest, lyrical-latest]
         arch: [amd64, arm64]
         include:
         - docker_tag: humble-latest
           docker_path: 'humble/latest'
         - docker_tag: jazzy-latest
           docker_path: 'jazzy/latest'
-        - docker_tag: kilted-latest
-          docker_path: 'kilted/latest'
         - docker_tag: lyrical-latest
           docker_path: 'lyrical/latest'
         - arch: amd64
@@ -94,7 +92,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        docker_tag: [humble-latest, jazzy-latest, kilted-latest, lyrical-latest]
+        docker_tag: [humble-latest, jazzy-latest, lyrical-latest]
 
     steps:
       -
@@ -126,7 +124,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        docker_tag: [humble, jazzy, kilted, lyrical]
+        docker_tag: [humble, jazzy, lyrical]
         include:
         - docker_tag: humble
           docker_path: 'humble'
@@ -134,11 +132,6 @@ jobs:
             linux/amd64
         - docker_tag: jazzy
           docker_path: 'jazzy'
-          docker_platforms: |
-            linux/amd64
-            linux/arm64
-        - docker_tag: kilted
-          docker_path: 'kilted'
           docker_platforms: |
             linux/amd64
             linux/arm64

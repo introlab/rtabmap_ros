@@ -46,7 +46,7 @@ colcon build --packages-up-to rtabmap_slam   # only what you need
 
 - Optional `rtabmap_sync` features are CMake options, `OFF` by default: `-DRTABMAP_SYNC_MULTI_RGBD=ON` (`rgbd_cameras>1`) and `-DRTABMAP_SYNC_USER_DATA=ON`. Code behind `#ifdef RTABMAP_SYNC_MULTI_RGBD` / `RTABMAP_SYNC_USER_DATA` must compile with the option both on and off. They generate many template instantiations: building them is slow and memory hungry (`MAKEFLAGS=-j<n>` helps).
 - Other dependencies are optional and detected at configure time (nav2_msgs, grid_map, octomap, find_object_2d, apriltag, ...). Check the CMake output to know what is actually compiled before assuming a code path is built.
-- CI (`.github/workflows/ros2.yml`) builds Humble, Jazzy, Kilted, Lyrical and Rolling against `introlab/rtabmap` `master`, with some rosdep keys skipped on newer distros (see the matrix). Code must build on all of them: see "ROS distro compatibility" below.
+- CI (`.github/workflows/ros2.yml`) builds Humble, Jazzy, Lyrical and Rolling against `introlab/rtabmap` `master`, with some rosdep keys skipped on newer distros (see the matrix). Code must build on all of them: see "ROS distro compatibility" below.
 
 ## Tests
 

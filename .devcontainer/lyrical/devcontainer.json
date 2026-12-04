@@ -16,7 +16,7 @@
       },
     "settings": {
       "python.autoComplete.extraPaths": [
-        "/opt/ros/kilted/lib/python3/dist-packages"
+        "/opt/ros/lyrical/lib/python3/dist-packages"
       ],
       "terminal.integrated.defaultProfile.linux": "bash"
     },
