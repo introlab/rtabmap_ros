@@ -5,12 +5,24 @@ All rights reserved. (BSD-3-Clause, see the repository root.)
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <random>
+#include <string>
+#include <thread>
+
+#include <pthread.h>
+#include <sched.h>
+#include <sys/prctl.h>
+#include <time.h>
+
+#include <rcutils/logging.h>
 
 #include <tf2_msgs/msg/tf_message.hpp>
 #include <tf2_ros/static_transform_broadcaster.hpp>
 
+#include <sensor_msgs/msg/imu.hpp>
 #include <std_srvs/srv/empty.hpp>
 
 #include <rtabmap_msgs/srv/reset_pose.hpp>
@@ -20,6 +32,7 @@ All rights reserved. (BSD-3-Clause, see the repository root.)
 #include <rtabmap/core/Parameters.h>
 #include <rtabmap/core/SensorData.h>
 #include <rtabmap/utilite/UDirectory.h>
+#include <rtabmap/utilite/UException.h>
 
 #include "msg_builders.hpp"
 #include "node_test_utils.hpp"
@@ -321,6 +334,173 @@ TEST_F(OdometryRosTest, processes_every_frame_of_a_burst_when_the_policy_is_off)
 			<< "only " << odom->size() << " of " << burst << " frames came back out";
 	spinFor(std::chrono::milliseconds(200));
 	EXPECT_EQ(burst, odom->size()) << "more poses than frames";
+}
+
+/**
+ * frame_policy 2 keeps a frame that cannot take the data mutex as pending, for the
+ * registration holding that mutex to hand it over before releasing it. These two land
+ * frames as such a mutex is being released, where a frame must still not be left pending
+ * with nothing to hand it over: the next frame would then find the data mutex free and a
+ * frame pending, and fail on "Condition (!hasPendingData_) not met!", an uncaught UException.
+ *
+ * The windows are a few instructions wide. To hit them, the frames are handed straight to
+ * processData() from this thread, sharing one CPU with the thread holding the mutexes: that
+ * thread then only runs while this one sleeps, and is interrupted wherever it is when the
+ * sleep ends. Empty frames register in microseconds and the sleeps last a random 0-50 us,
+ * so they end all over it. Without the fix, each failed in every one of 10 runs, within
+ * 100 to 2200 frames (0.2 s); with it, they hand in 100000 frames (about 3 s each).
+ */
+class OneCpu
+{
+public:
+	/// Pins the calling thread, and the threads it starts from now on, to the CPU it is on.
+	OneCpu()
+	{
+		sched_getaffinity(0, sizeof(before_), &before_);
+		cpu_set_t one;
+		CPU_ZERO(&one);
+		CPU_SET(sched_getcpu(), &one);
+		pinned_ = sched_setaffinity(0, sizeof(one), &one) == 0;
+		slack_ = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
+		prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0); // sleeps as short as asked
+	}
+	~OneCpu()
+	{
+		prctl(PR_SET_TIMERSLACK, (unsigned long)slack_, 0, 0, 0);
+		sched_setaffinity(0, sizeof(before_), &before_);
+	}
+	bool pinned() const {return pinned_;}
+private:
+	cpu_set_t before_;
+	bool pinned_;
+	int slack_;
+};
+
+/// Stamp of frame @p i of handInFramesRacing().
+rclcpp::Time racingFrameStamp(int i)
+{
+	return rclcpp::Time(1, 0) + rclcpp::Duration(0, i*1000);
+}
+
+/// Hands @p count empty frames to processData(), sleeping a random 0-50 us after each, and
+/// keeps the index of the last one handed in in @p handedIn. Returns what the first one to
+/// throw threw, empty if none did.
+std::string handInFramesRacing(rtabmap_odom::OdometryROS & node, int count,
+		std::atomic<int> * handedIn = nullptr)
+{
+	std::mt19937 rng(0x5EED);
+	std::uniform_int_distribution<long> sleepNs(0, 50000);
+	for(int i=0; i<count; ++i)
+	{
+		std_msgs::msg::Header header;
+		header.frame_id = "base_link";
+		header.stamp = racingFrameStamp(i);
+		if(handedIn)
+		{
+			handedIn->store(i);
+		}
+		rtabmap::SensorData data;
+		data.setStamp(rclcpp::Time(header.stamp).seconds());
+		try
+		{
+			node.processData(data, header);
+		}
+		catch(const UException & e)
+		{
+			return "frame " + std::to_string(i) + ": " + e.what();
+		}
+		const timespec sleep{0, sleepNs(rng)};
+		nanosleep(&sleep, nullptr);
+	}
+	return "";
+}
+
+/// A frame arriving as a registration releases its mutexes, when nothing arrived during that
+/// registration (so it hands nothing over and its thread goes back to waiting). This is the
+/// one seen on robots, after a few frames skipped as not moving enough: they register in a
+/// fraction of the frame period.
+TEST_F(OdometryRosTest, never_leaves_a_frame_pending_when_it_arrives_as_a_registration_ends)
+{
+	OneCpu cpu; // before the node: its registration thread starts in the constructor
+	ASSERT_TRUE(cpu.pinned());
+	std::shared_ptr<rtabmap_odom::ICPOdometry> node = makeNode({rclcpp::Parameter("frame_policy", 2)});
+
+	const std::string error = handInFramesRacing(*node, 100000);
+	EXPECT_TRUE(error.empty()) << "a frame was left pending, " << error;
+}
+
+/// A frame arriving during a reset_odom, which a multi-threaded executor runs in parallel
+/// with the data callbacks.
+TEST_F(OdometryRosTest, never_leaves_a_frame_pending_when_it_arrives_during_a_reset)
+{
+	OneCpu cpu;
+	ASSERT_TRUE(cpu.pinned());
+	std::shared_ptr<rtabmap_odom::ICPOdometry> node = makeNode({rclcpp::Parameter("frame_policy", 2)});
+	rcutils_logging_set_logger_level(node->get_logger().get_name(), RCUTILS_LOG_SEVERITY_WARN); // a line per reset
+
+	std::atomic<bool> stop{false};
+	std::thread resetter([&]() {
+		std::shared_ptr<std_srvs::srv::Empty::Request> req = std::make_shared<std_srvs::srv::Empty::Request>();
+		std::shared_ptr<std_srvs::srv::Empty::Response> res = std::make_shared<std_srvs::srv::Empty::Response>();
+		while(!stop.load())
+		{
+			node->resetOdom(nullptr, req, res);
+		}
+	});
+	const std::string error = handInFramesRacing(*node, 100000);
+	stop.store(true);
+	resetter.join();
+	EXPECT_TRUE(error.empty()) << "a frame was left pending, " << error;
+}
+
+/// A frame arriving while the IMU callback holds the data mutex (wait_imu_to_init), which a
+/// multi-threaded executor runs in parallel with the data callbacks. The IMU messages are
+/// handed to the node's subscription directly, on a thread of their own, as such an
+/// executor would.
+TEST_F(OdometryRosTest, never_leaves_a_frame_pending_when_it_arrives_during_an_imu_callback)
+{
+	OneCpu cpu;
+	ASSERT_TRUE(cpu.pinned());
+	std::shared_ptr<rtabmap_odom::ICPOdometry> node = makeNode({
+			rclcpp::Parameter("frame_policy", 2),
+			rclcpp::Parameter("wait_imu_to_init", true)});
+
+	rclcpp::SubscriptionBase::SharedPtr imuSub;
+	node->get_node_base_interface()->for_each_callback_group(
+		[&](const rclcpp::CallbackGroup::SharedPtr & group) {
+			group->find_subscription_ptrs_if([&](const rclcpp::SubscriptionBase::SharedPtr & sub) {
+				if(std::string(sub->get_topic_name()) == "/imu")
+				{
+					imuSub = sub;
+				}
+				return false;
+			});
+		});
+	ASSERT_TRUE(imuSub) << "no subscription to /imu";
+	// The frames often outrun the IMU thread, sharing the CPU with it: an error per frame
+	// left without a newer IMU, and a line per registration.
+	rcutils_logging_set_logger_level(node->get_logger().get_name(), RCUTILS_LOG_SEVERITY_FATAL);
+
+	std::atomic<int> handedIn{0};
+	std::atomic<bool> stop{false};
+	std::thread imu([&]() {
+		while(!stop.load())
+		{
+			// Just after the last frame, so that every frame has its IMU without them piling
+			// up: the ones with the same stamp are ignored. In the node's frame: no TF needed.
+			std::shared_ptr<sensor_msgs::msg::Imu> msg = std::make_shared<sensor_msgs::msg::Imu>();
+			msg->header.frame_id = "base_link";
+			msg->header.stamp = racingFrameStamp(handedIn.load()) + rclcpp::Duration(0, 500);
+			msg->orientation.w = 1.0;
+			msg->linear_acceleration.z = 9.81;
+			std::shared_ptr<void> message = msg;
+			imuSub->handle_message(message, rclcpp::MessageInfo());
+		}
+	});
+	const std::string error = handInFramesRacing(*node, 100000, &handedIn);
+	stop.store(true);
+	imu.join();
+	EXPECT_TRUE(error.empty()) << "a frame was left pending, " << error;
 }
 
 /// frame_policy is 2 by default; the deprecated always_process_most_recent_frame is used

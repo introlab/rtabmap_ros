@@ -672,6 +672,11 @@ void OdometryROS::callbackIMU(const sensor_msgs::msg::Imu::SharedPtr msg)
 				newestImuStamp = imus_.rbegin()->first;
 			}
 		}
+		// pendingMutex_ first, as in processData(data, header): holding dataMutex_ alone, a
+		// frame arriving meanwhile would be kept as pending with no registration to hand it
+		// over (callbacks of this group and the data's run in parallel in a multi-threaded
+		// executor).
+		UScopeMutex pendingLock(pendingMutex_);
 		UScopeMutex dataLock(dataMutex_, false);
 		if(dataLock.lockTry() == 0)
 		{
@@ -680,6 +685,7 @@ void OdometryROS::callbackIMU(const sensor_msgs::msg::Imu::SharedPtr msg)
 				bufferedDataToProcess_ = false;
 				dataReady_.release();
 			}
+			dataLock.unlock(); // before pendingMutex_, see processData()
 		}
 	}
 }
@@ -691,6 +697,9 @@ void OdometryROS::processData(SensorData & data, const std_msgs::msg::Header & h
 	// pendingMutex_ before trying dataMutex_ (not blocking, so no deadlock with the
 	// registration locking them the other way): a frame that cannot get dataMutex_ is then
 	// pending before that registration hands the pending frame over, see processData().
+	// Whoever holds dataMutex_ holds pendingMutex_ too when releasing it (the registration,
+	// reset(), callbackIMU() and this), so getting dataMutex_ here means no frame can be
+	// pending.
 	UScopeMutex pendingLock(pendingMutex_);
 	UScopeMutex dataLock(dataMutex_, false);
 	if(dataLock.lockTry() == 0)
@@ -790,6 +799,11 @@ void OdometryROS::processData()
 		++processedMsgs_;
 		dataReady_.release();
 	}
+	// dataMutex_ before pendingMutex_, not in the reverse order of the locks above: between
+	// the two, a frame would find pendingMutex_ free and dataMutex_ still taken, and be kept
+	// as pending after the check above, with nothing left to hand it over.
+	lock.unlock();
+	pendingLock.unlock();
 }
 
 void OdometryROS::processDataLocked()
@@ -1658,7 +1672,12 @@ void OdometryROS::resetToPose(
 
 void OdometryROS::reset(const Transform & pose)
 {
+	// Both, for all of it: holding dataMutex_ alone, a frame arriving during the reset would
+	// be kept as pending with no registration to hand it over (the reset services run in
+	// parallel with the data callbacks in a multi-threaded executor). In the same order as
+	// the registration, which also gets here (time jump) with dataMutex_ already held.
 	UScopeMutex lock(dataMutex_);
+	UScopeMutex pendingLock(pendingMutex_);
 	odometry_->reset(pose);
 	guess_.setNull();
 	// Clearing this is what tells the next frame to restart from the guess frame rather
@@ -1676,11 +1695,9 @@ void OdometryROS::reset(const Transform & pose)
 	dataToProcess_ = SensorData();
 	dataHeaderToProcess_ = std_msgs::msg::Header();
 	bufferedDataToProcess_ = false;
-	pendingMutex_.lock();
 	pendingData_ = SensorData();
 	pendingHeader_ = std_msgs::msg::Header();
 	hasPendingData_ = false;
-	pendingMutex_.unlock();
 	imuMutex_.lock();
 	imus_.clear();
 	imusPending_.clear();
@@ -1690,6 +1707,11 @@ void OdometryROS::reset(const Transform & pose)
 	imuMotionPredictorMutex_.lock();
 	imuMotionPredictor_.reset();
 	imuMotionPredictorMutex_.unlock();
+	lock.unlock(); // dataMutex_ before pendingMutex_, see processData()
+	pendingLock.unlock();
+	// Without pendingMutex_: the synchronizers it replaces may be in a data callback waiting
+	// for it. (dataMutex_ never protected them, and is still held here when the registration
+	// resets itself.)
 	this->flushCallbacks();
 }
 
