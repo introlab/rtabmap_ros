@@ -21,16 +21,13 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        ros_distro: [humble, jazzy, kilted, lyrical, rolling]
+        ros_distro: [humble, jazzy, lyrical, rolling]
         include:
         - ros_distro: humble
           skip_keys: ''
           packages: 'rtabmap_ros rtabmap_conversions rtabmap_odom rtabmap_slam rtabmap_sync rtabmap_util rtabmap_python rtabmap_launch rtabmap_examples rtabmap_demos'
         - ros_distro: jazzy
           skip_keys: ''
-          packages: 'rtabmap_ros rtabmap_conversions rtabmap_odom rtabmap_slam rtabmap_sync rtabmap_util rtabmap_python rtabmap_launch rtabmap_examples rtabmap_demos'
-        - ros_distro: kilted
-          skip_keys: 'grid_map_ros'
           packages: 'rtabmap_ros rtabmap_conversions rtabmap_odom rtabmap_slam rtabmap_sync rtabmap_util rtabmap_python rtabmap_launch rtabmap_examples rtabmap_demos'
         - ros_distro: lyrical
           skip_keys: 'velodyne grid_map_ros libpointmatcher find_object_2d'
