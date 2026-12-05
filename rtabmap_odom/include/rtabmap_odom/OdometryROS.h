@@ -286,7 +286,9 @@ private:
 	bool bufferedDataToProcess_;
 	double imuUntilStampToProcess_; // IMU needed up to this stamp to process the buffered data
 	// frame_policy 2: the newest frame arrived while registering, next to process.
-	// Locked after dataMutex_, except by processData(data, header) which only tries dataMutex_.
+	// Locked after dataMutex_, except by processData(data, header) and callbackIMU() which
+	// only try dataMutex_. Whoever holds dataMutex_ releases it before this one, so that a
+	// frame kept as pending always has a registration left to hand it over.
 	UMutex pendingMutex_;
 	rtabmap::SensorData pendingData_;
 	std_msgs::msg::Header pendingHeader_;
